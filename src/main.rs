@@ -4,7 +4,7 @@ use std::{
     sync::{LazyLock, RwLock},
     time::Duration,
 };
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 use ambient_weather::error::{Error, Result};
 use ambient_weather::{RealtimeClient, RealtimeEvent};
@@ -154,31 +154,51 @@ async fn config_interceptor_handler(
     }
 }
 
+/// Fixed delay between reconnect attempts.
+const RECONNECT_INTERVAL: Duration = Duration::from_secs(10);
+/// Upper bound for the socket.io handshake. The library has no timeout of its
+/// own, so a half-open TCP connection would otherwise hang forever.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound for emit/disconnect calls on the socket.
+const SOCKET_OP_TIMEOUT: Duration = Duration::from_secs(10);
+/// If no event arrives for this long, the connection is considered dead even
+/// if the library never reported a close/error (the station pushes data
+/// roughly every minute).
+const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
 async fn init_api_scrape(base_url: String, application_key: String, api_key: String) -> Result<()> {
-    // Exponential backoff reconnect loop
-    let mut backoff_secs: u64 = 1;
-    let max_backoff_secs: u64 = 30;
     loop {
+        set_status(DeviceStatusDto::Panic);
+
+        match timeout(
+            CONNECT_TIMEOUT,
+            RealtimeClient::connect_with_base(&base_url, &application_key),
+        )
+        .await
         {
-            let mut status = CONNECTION_STATUS.write().unwrap();
-            *status = DeviceStatusDto::Panic;
-        }
-
-        match RealtimeClient::connect_with_base(&base_url, &application_key).await {
-            Ok((socket, mut rx)) => {
-                // Connected to transport; wait a bit, then process events
-                backoff_secs = 1;
-                sleep(Duration::from_secs(1)).await;
-
-                while let Some(event) = rx.recv().await {
+            Ok(Ok((socket, mut rx))) => {
+                loop {
+                    let event = match timeout(INACTIVITY_TIMEOUT, rx.recv()).await {
+                        Ok(Some(event)) => event,
+                        Ok(None) => {
+                            println!("event channel closed; will attempt to reconnect");
+                            break;
+                        }
+                        Err(_) => {
+                            println!(
+                                "no events for {}s; will attempt to reconnect",
+                                INACTIVITY_TIMEOUT.as_secs()
+                            );
+                            break;
+                        }
+                    };
                     match event {
                         RealtimeEvent::Subscribed(body) => {
                             println!(
                                 "Subscribed: {} devices, invalid: {:?}",
                                 body.device_count, body.invalid_api_keys
                             );
-                            let mut status = CONNECTION_STATUS.write().unwrap();
-                            *status = DeviceStatusDto::Online;
+                            set_status(DeviceStatusDto::Online);
                         }
                         RealtimeEvent::Data(dp) => {
                             println!("data received {dp:?}");
@@ -186,45 +206,48 @@ async fn init_api_scrape(base_url: String, application_key: String, api_key: Str
                             *new_data = Some(dp);
                         }
                         RealtimeEvent::Connected => {
+                            set_status(DeviceStatusDto::Online);
+                            match timeout(
+                                SOCKET_OP_TIMEOUT,
+                                RealtimeClient::subscribe(&socket, std::slice::from_ref(&api_key)),
+                            )
+                            .await
                             {
-                                let mut status = CONNECTION_STATUS.write().unwrap();
-                                *status = DeviceStatusDto::Online;
-                            }
-                            match RealtimeClient::subscribe(&socket, std::slice::from_ref(&api_key))
-                                .await
-                            {
-                                Ok(_) => {
-                                    println!("subscribed");
-                                }
-                                Err(e) => {
-                                    println!("error subscribing: {e}");
+                                Ok(Ok(_)) => println!("subscribed"),
+                                Ok(Err(e)) => println!("error subscribing: {e}"),
+                                Err(_) => {
+                                    println!("subscribe timed out; will attempt to reconnect");
+                                    break;
                                 }
                             }
                         }
                         RealtimeEvent::Disconnected => {
                             println!("websocket disconnected; will attempt to reconnect");
-                            let mut status = CONNECTION_STATUS.write().unwrap();
-                            *status = DeviceStatusDto::Panic;
-                            break; // break event loop to reconnect
+                            break;
                         }
                     }
                 }
 
-                // Tear down the old connection so its background task stops
-                let _ = socket.disconnect().await;
+                set_status(DeviceStatusDto::Panic);
+                // Tear down the old connection so its background task stops.
+                // Bounded, because disconnecting a dead socket can hang too.
+                if timeout(SOCKET_OP_TIMEOUT, socket.disconnect()).await.is_err() {
+                    println!("disconnect timed out; dropping socket");
+                }
             }
-            Err(e) => match e {
-                Error::ConnectError(err) => {
-                    println!("connect error: {err}");
-                }
-                Error::EmitError(err) => {
-                    println!("emit error during connect: {err}");
-                }
+            Ok(Err(e)) => match e {
+                Error::ConnectError(err) => println!("connect error: {err}"),
+                Error::EmitError(err) => println!("emit error during connect: {err}"),
             },
+            Err(_) => println!("connect timed out after {}s", CONNECT_TIMEOUT.as_secs()),
         }
 
-        println!("reconnecting in {backoff_secs}s...");
-        sleep(Duration::from_secs(backoff_secs)).await;
-        backoff_secs = (backoff_secs.saturating_mul(2)).min(max_backoff_secs);
+        println!("reconnecting in {}s...", RECONNECT_INTERVAL.as_secs());
+        sleep(RECONNECT_INTERVAL).await;
     }
+}
+
+fn set_status(new_status: DeviceStatusDto) {
+    let mut status = CONNECTION_STATUS.write().unwrap();
+    *status = new_status;
 }

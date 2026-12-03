@@ -1,9 +1,11 @@
 mod ambient_weather;
+use rust_socketio::asynchronous::Client;
 use std::{
     collections::HashMap,
     sync::{LazyLock, RwLock},
     time::Duration,
 };
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{sleep, timeout};
 
 use ambient_weather::error::{Error, Result};
@@ -170,30 +172,12 @@ async fn init_api_scrape(base_url: String, application_key: String, api_key: Str
     loop {
         set_status(DeviceStatusDto::Panic);
 
-        // rust_socketio spawns its stream poller as a detached task on the
-        // current runtime and offers no way to abort it. Running each session
-        // on its own runtime lets us cancel that task (and drop its transport)
-        // by shutting the runtime down, even if a graceful disconnect stalls.
         let (base_url, application_key, api_key) =
             (base_url.clone(), application_key.clone(), api_key.clone());
-        let session = tokio::task::spawn_blocking(move || {
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(e) => {
-                    println!("failed to create session runtime: {e}");
-                    return;
-                }
-            };
-            rt.block_on(run_session(&base_url, &application_key, &api_key));
-            rt.shutdown_background();
+        run_isolated(move || async move {
+            run_session(&base_url, &application_key, &api_key).await;
         })
         .await;
-        if let Err(e) = session {
-            println!("session task failed: {e}");
-        }
 
         set_status(DeviceStatusDto::Panic);
         println!("reconnecting in {}s...", RECONNECT_INTERVAL.as_secs());
@@ -201,82 +185,93 @@ async fn init_api_scrape(base_url: String, application_key: String, api_key: Str
     }
 }
 
+/// Runs a future on its own runtime and shuts that runtime down afterwards.
+///
+/// rust_socketio spawns its stream poller as a detached task with no abort
+/// handle. Shutting down the runtime is the only way to cancel that task (and
+/// close its transport) when a graceful disconnect stalls.
+async fn run_isolated<F, Fut>(make_future: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = ()>,
+{
+    let result = tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("failed to create session runtime");
+        rt.block_on(make_future());
+        rt.shutdown_background();
+    })
+    .await;
+    if let Err(e) = result {
+        println!("session task failed: {e}");
+    }
+}
+
 /// Runs a single connection session until it disconnects or stalls.
 async fn run_session(base_url: &str, application_key: &str, api_key: &str) {
-    {
-        match timeout(
-            CONNECT_TIMEOUT,
-            RealtimeClient::connect_with_base(base_url, application_key),
-        )
-        .await
-        {
-            Ok(Ok((socket, mut rx))) => {
-                loop {
-                    let event = match timeout(INACTIVITY_TIMEOUT, rx.recv()).await {
-                        Ok(Some(event)) => event,
-                        Ok(None) => {
-                            println!("event channel closed; will attempt to reconnect");
-                            break;
-                        }
-                        Err(_) => {
-                            println!(
-                                "no events for {}s; will attempt to reconnect",
-                                INACTIVITY_TIMEOUT.as_secs()
-                            );
-                            break;
-                        }
-                    };
-                    match event {
-                        RealtimeEvent::Subscribed(body) => {
-                            println!(
-                                "Subscribed: {} devices, invalid: {:?}",
-                                body.device_count, body.invalid_api_keys
-                            );
-                            set_status(DeviceStatusDto::Online);
-                        }
-                        RealtimeEvent::Data(dp) => {
-                            println!("data received {dp:?}");
-                            let mut new_data = NEWEST_DATA_MUTEX.write().unwrap();
-                            *new_data = Some(dp);
-                        }
-                        RealtimeEvent::Connected => {
-                            set_status(DeviceStatusDto::Online);
-                            match timeout(
-                                SOCKET_OP_TIMEOUT,
-                                RealtimeClient::subscribe(&socket, &[api_key.to_string()]),
-                            )
-                            .await
-                            {
-                                Ok(Ok(_)) => println!("subscribed"),
-                                Ok(Err(e)) => println!("error subscribing: {e}"),
-                                Err(_) => {
-                                    println!("subscribe timed out; will attempt to reconnect");
-                                    break;
-                                }
-                            }
-                        }
-                        RealtimeEvent::Disconnected => {
-                            println!("websocket disconnected; will attempt to reconnect");
-                            break;
-                        }
-                    }
-                }
+    let connect = RealtimeClient::connect_with_base(base_url, application_key);
+    let (socket, mut rx) = match timeout(CONNECT_TIMEOUT, connect).await {
+        Ok(Ok(connection)) => connection,
+        Ok(Err(e)) => {
+            println!("connect failed: {e}");
+            return;
+        }
+        Err(_) => {
+            println!("connect timed out after {}s", CONNECT_TIMEOUT.as_secs());
+            return;
+        }
+    };
 
-                set_status(DeviceStatusDto::Panic);
-                // Tear down the old connection so its background task stops.
-                // Bounded, because disconnecting a dead socket can hang too.
-                if timeout(SOCKET_OP_TIMEOUT, socket.disconnect())
-                    .await
-                    .is_err()
-                {
-                    println!("disconnect timed out; aborting session");
+    let reason = handle_events(&socket, &mut rx, &[api_key.to_string()]).await;
+    println!("{reason}; will attempt to reconnect");
+    set_status(DeviceStatusDto::Panic);
+
+    // Bounded, because disconnecting a dead socket can hang too.
+    if timeout(SOCKET_OP_TIMEOUT, socket.disconnect())
+        .await
+        .is_err()
+    {
+        println!("disconnect timed out; aborting session");
+    }
+}
+
+/// Handles events until the connection should be dropped, and returns why.
+async fn handle_events(
+    socket: &Client,
+    rx: &mut UnboundedReceiver<RealtimeEvent>,
+    api_keys: &[String],
+) -> &'static str {
+    loop {
+        let event = match timeout(INACTIVITY_TIMEOUT, rx.recv()).await {
+            Ok(Some(event)) => event,
+            Ok(None) => return "event channel closed",
+            Err(_) => return "no events within the inactivity timeout",
+        };
+
+        match event {
+            RealtimeEvent::Connected => {
+                set_status(DeviceStatusDto::Online);
+                let subscribe = RealtimeClient::subscribe(socket, api_keys);
+                match timeout(SOCKET_OP_TIMEOUT, subscribe).await {
+                    Ok(Ok(())) => println!("subscribed"),
+                    Ok(Err(e)) => println!("error subscribing: {e}"),
+                    Err(_) => return "subscribe timed out",
                 }
             }
-            Ok(Err(e)) => match e {
-                Error::ConnectError(err) => println!("connect error: {err}"),
-                Error::EmitError(err) => println!("emit error during connect: {err}"),
-            },
-            Err(_) => println!("connect timed out after {}s", CONNECT_TIMEOUT.as_secs()),
+            RealtimeEvent::Subscribed(body) => {
+                println!(
+                    "Subscribed: {} devices, invalid: {:?}",
+                    body.device_count, body.invalid_api_keys
+                );
+                set_status(DeviceStatusDto::Online);
+            }
+            RealtimeEvent::Data(dp) => {
+                println!("data received {dp:?}");
+                *NEWEST_DATA_MUTEX.write().unwrap() = Some(dp);
+            }
+            RealtimeEvent::Disconnected => return "websocket disconnected",
         }
     }
 }

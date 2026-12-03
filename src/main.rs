@@ -170,9 +170,43 @@ async fn init_api_scrape(base_url: String, application_key: String, api_key: Str
     loop {
         set_status(DeviceStatusDto::Panic);
 
+        // rust_socketio spawns its stream poller as a detached task on the
+        // current runtime and offers no way to abort it. Running each session
+        // on its own runtime lets us cancel that task (and drop its transport)
+        // by shutting the runtime down, even if a graceful disconnect stalls.
+        let (base_url, application_key, api_key) =
+            (base_url.clone(), application_key.clone(), api_key.clone());
+        let session = tokio::task::spawn_blocking(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    println!("failed to create session runtime: {e}");
+                    return;
+                }
+            };
+            rt.block_on(run_session(&base_url, &application_key, &api_key));
+            rt.shutdown_background();
+        })
+        .await;
+        if let Err(e) = session {
+            println!("session task failed: {e}");
+        }
+
+        set_status(DeviceStatusDto::Panic);
+        println!("reconnecting in {}s...", RECONNECT_INTERVAL.as_secs());
+        sleep(RECONNECT_INTERVAL).await;
+    }
+}
+
+/// Runs a single connection session until it disconnects or stalls.
+async fn run_session(base_url: &str, application_key: &str, api_key: &str) {
+    {
         match timeout(
             CONNECT_TIMEOUT,
-            RealtimeClient::connect_with_base(&base_url, &application_key),
+            RealtimeClient::connect_with_base(base_url, application_key),
         )
         .await
         {
@@ -209,7 +243,7 @@ async fn init_api_scrape(base_url: String, application_key: String, api_key: Str
                             set_status(DeviceStatusDto::Online);
                             match timeout(
                                 SOCKET_OP_TIMEOUT,
-                                RealtimeClient::subscribe(&socket, std::slice::from_ref(&api_key)),
+                                RealtimeClient::subscribe(&socket, &[api_key.to_string()]),
                             )
                             .await
                             {
@@ -231,8 +265,11 @@ async fn init_api_scrape(base_url: String, application_key: String, api_key: Str
                 set_status(DeviceStatusDto::Panic);
                 // Tear down the old connection so its background task stops.
                 // Bounded, because disconnecting a dead socket can hang too.
-                if timeout(SOCKET_OP_TIMEOUT, socket.disconnect()).await.is_err() {
-                    println!("disconnect timed out; dropping socket");
+                if timeout(SOCKET_OP_TIMEOUT, socket.disconnect())
+                    .await
+                    .is_err()
+                {
+                    println!("disconnect timed out; aborting session");
                 }
             }
             Ok(Err(e)) => match e {
@@ -241,9 +278,6 @@ async fn init_api_scrape(base_url: String, application_key: String, api_key: Str
             },
             Err(_) => println!("connect timed out after {}s", CONNECT_TIMEOUT.as_secs()),
         }
-
-        println!("reconnecting in {}s...", RECONNECT_INTERVAL.as_secs());
-        sleep(RECONNECT_INTERVAL).await;
     }
 }
 
